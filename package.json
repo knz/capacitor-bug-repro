@@ -2,9 +2,11 @@
   "name": "capacitor-savedcalls-race",
   "version": "0.0.1",
   "private": true,
-  "description": "Reproduction for ionic-team/capacitor#8727: Bridge.savedCalls / savedPermissionCallIds race on Android",
+  "description": "Reproductions for unsynchronized cross-thread state in Capacitor Android: Bridge.savedCalls (ionic-team/capacitor#8727) and the per-plugin listener table",
   "scripts": {
-    "test": "cap sync android && cd android && ./gradlew --no-build-cache :app:cleanTestDebugUnitTest :app:testDebugUnitTest --tests com.getcapacitor.SavedCallsRaceTest",
+    "test": "npm run test:savedcalls; npm run test:listeners",
+    "test:savedcalls": "cap sync android && cd android && ./gradlew --no-build-cache :app:cleanTestDebugUnitTest :app:testDebugUnitTest --tests com.getcapacitor.SavedCallsRaceTest",
+    "test:listeners": "cap sync android && cd android && ./gradlew --no-build-cache :app:cleanTestDebugUnitTest :app:testDebugUnitTest --tests com.getcapacitor.ListenerTableRaceTest",
     "fix:apply": "patch -p2 -d node_modules/@capacitor/android < patches/pr-8776.diff",
     "fix:revert": "patch -R -p2 -d node_modules/@capacitor/android < patches/pr-8776.diff"
   },

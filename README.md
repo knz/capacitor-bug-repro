@@ -1,18 +1,49 @@
-# Reproduction: ionic-team/capacitor#8727
+# Capacitor Android: unsynchronized cross-thread state
 
-Android `Bridge.savedCalls` and `Bridge.savedPermissionCallIds` are a `HashMap` and a
-`HashMap` of `LinkedList`s, read and written from more than one thread without a lock.
-Issue: https://github.com/ionic-team/capacitor/issues/8727
+Two reproductions, each a JVM unit test in a stock Capacitor 8.6.0 app (`npm init` +
+`npx cap add android`). No device or emulator is needed.
 
-This is a stock Capacitor 8.6.0 app (`npm init` + `npx cap add android`, unchanged
-except for test logging in `android/app/build.gradle`) with one JVM unit test,
-[`android/app/src/test/java/com/getcapacitor/SavedCallsRaceTest.java`](android/app/src/test/java/com/getcapacitor/SavedCallsRaceTest.java).
-No device or emulator is needed.
+| Test | State | Issue |
+|---|---|---|
+| [`SavedCallsRaceTest`](android/app/src/test/java/com/getcapacitor/SavedCallsRaceTest.java) | `Bridge.savedCalls`, `Bridge.savedPermissionCallIds` | https://github.com/ionic-team/capacitor/issues/8727 |
+| [`ListenerTableRaceTest`](android/app/src/test/java/com/getcapacitor/ListenerTableRaceTest.java) | `Plugin.eventListeners`, `Plugin.retainedEventArguments` | https://github.com/ionic-team/capacitor/issues/8786 |
 
-## What the test does
+Changes to the generated project: the two test files, and in `android/app/build.gradle`
+test logging, `unitTests.returnDefaultValues` (Capacitor's `Logger` calls
+`android.util.Log`) and a test dependency on `org.json` (for `JSObject`; the `android.jar`
+one is a stub in local unit tests).
 
-It calls the real `Bridge` methods from `@capacitor/android` 8.6.0 on two threads, in the
-pattern Capacitor itself uses:
+## Run
+
+Requirements: Node/npm, JDK 21 (the version tested; Gradle 8.14.3, which the generated
+wrapper pins, failed on JDK 25 in another project on the same host), and the Android SDK
+(`ANDROID_HOME`, or `sdk.dir` in `android/local.properties`).
+
+```sh
+npm install
+npm test                 # both tests (each runs `cap sync android` first)
+npm run test:savedcalls  # SavedCallsRaceTest only
+npm run test:listeners   # ListenerTableRaceTest only
+
+npm run fix:apply        # applies PR #8776 to node_modules/@capacitor/android
+npm run test:savedcalls  # passes
+npm run fix:revert
+```
+
+The test scripts turn off the Gradle build cache. Otherwise a cached result from an earlier
+run can be restored and the test does not run.
+
+Both tests run their threads back to back with no other work between the calls, so they
+reach these interleavings much more often than an app does. They show that the
+interleavings break the data structures. They do not measure how often that happens on a
+device.
+
+Results below: Linux x86_64, 16 cores, JDK 21.
+
+## 1. `Bridge.savedCalls` / `savedPermissionCallIds` (#8727)
+
+`SavedCallsRaceTest` calls the real `Bridge` methods on two threads, in the pattern
+Capacitor itself uses:
 
 | Test thread | Stands for | Bridge calls |
 |---|---|---|
@@ -40,41 +71,61 @@ After both threads finish, each round checks:
 
 200 rounds of 5000 listener calls and 2500 permission calls each.
 
-## Run
-
-Requirements: Node/npm, JDK 21 (the version tested; Gradle 8.14.3, which the generated
-wrapper pins, failed on JDK 25 in another project on the same host), and the Android SDK
-(`ANDROID_HOME`, or `sdk.dir` in `android/local.properties`).
-
-```sh
-npm install
-npm test                 # runs `cap sync android`, then the test. Capacitor 8.6.0 as published: fails
-
-npm run fix:apply        # applies PR #8776 to node_modules/@capacitor/android
-npm test                 # passes
-npm run fix:revert
-```
-
 `patches/pr-8776.diff` is the output of `gh pr diff 8776` at the PR's head commit
 `4e2cf7027a1a2161eb2712c35158f96b2a505f1f`. It applies to 8.6.0 with line offsets.
-`npm test` turns off the Gradle build cache. Otherwise a cached result from the other
-variant can be restored and the test does not run.
 
-## Results observed (Linux x86_64, 16 cores, JDK 21)
+Results:
 
-Capacitor 8.6.0, five runs: every round failed in every run (200/200 per run).
+- Capacitor 8.6.0, eight runs: 200/200 rounds failed in every run. Per run, lostListeners
+  20-42, lostPermissionCalls 147k-216k (of 500k), staleEntries 155k-222k.
+- With PR #8776 applied, five runs: 0 failed rounds, all counters 0.
 
-| Run | lostListeners | lostPermissionCalls | staleEntries |
-|---|---|---|---|
-| 1 | 39 | 155489 | 164855 |
-| 2 | 25 | 147106 | 155510 |
-| 3 | 20 | 175094 | 184511 |
-| 4 | 31 | 213429 | 220991 |
-| 5 | 42 | 196434 | 201942 |
+## 2. `Plugin.eventListeners` / `retainedEventArguments` (#8786)
 
-With PR #8776 applied, four runs: 0 failed rounds, all counters 0.
+Each plugin keeps its listeners in `eventListeners` (`HashMap<String, List<PluginCall>>`,
+the lists are `ArrayList`s) and events fired before the first listener in
+`retainedEventArguments` (`HashMap<String, List<JSObject>>`), with no lock. In an app:
 
-The test runs the two threads back to back with no other work between the calls, so it
-reaches these interleavings much more often than an app does. It shows that the
-interleavings break the data structures. It does not measure how often they happen on
-a device.
+| Thread | Access |
+|---|---|
+| `CapacitorPlugins` handler thread | `addListener` (map put, list add; the first listener of an event also takes and delivers the retained events), `removeListener` (list remove) |
+| main thread | `Bridge.reset()` on page load -> `removeAllListeners()` -> `eventListeners.clear()` |
+| the thread the plugin calls `notifyListeners` from | reads the map and copies the list (`new CopyOnWriteArrayList(listeners)`); with no listener and `retainUntilConsumed`, appends to `retainedEventArguments`. For `@capacitor/app` this is the main thread; for a plugin forwarding events from a native callback, that callback's thread |
+
+`ListenerTableRaceTest` uses a plain `Plugin` (its constructor sets up both maps; no
+bridge is needed except `removeListener`'s `getSavedCall`, for which the test reuses the
+constructor-less `Bridge` of test 1, touched by one thread only). Listener calls are
+`PluginCall` subclasses that record what they receive instead of sending it to a WebView.
+Two scenarios, each run on the stock `Plugin` and on `LockedPlugin`, a subclass that runs
+`addListener`, `removeListener`, `removeAllListeners`, `notifyListeners` and
+`hasListeners` under one re-entrant lock:
+
+- **notifyWhileListenersChange** (200 rounds): the `CapacitorPlugins` thread adds 2000
+  listeners and removes every second one while a `notifier` thread calls
+  `notifyListeners` in a loop. Checks that `notifyListeners` never throws and that 1000
+  listeners remain.
+- **retainedEventsReachFirstListener** (20000 rounds): the `notifier` thread fires 40
+  numbered events with `retainUntilConsumed = true`; the `CapacitorPlugins` thread adds
+  the first listener after a random number of them. Each event must reach the listener
+  exactly once, directly or as a retained event.
+
+Results, stock `Plugin`, four runs:
+
+| Scenario | Failed rounds per run | What failed |
+|---|---|---|
+| notifyWhileListenersChange | 154-196 of 200 | `NullPointerException` in `notifyListeners` (`call` is `null` in the list copy; probably the copy read the `ArrayList` while `add` or `remove` changed it), 528-2948 per run |
+| retainedEventsReachFirstListener | 340-877 of 20000 | events never delivered (4290-8552 per run), and `ConcurrentModificationException` thrown by `addListener` on the `CapacitorPlugins` thread (164-313 per run) |
+
+`LockedPlugin`: 0 failed rounds in every run of both scenarios (three runs of the first
+scenario, four of the second).
+
+What these would do in an app, from reading the 8.6.0 sources (not observed in an app):
+
+- The `NullPointerException` is thrown to the caller of `notifyListeners`; for
+  `@capacitor/app` that is the main thread.
+- An exception in `addListener` is caught by the runnable in `Bridge.callPluginMethod` and
+  rethrown as a `RuntimeException` on the `CapacitorPlugins` handler thread; Capacitor does
+  not catch it there.
+- A lost event is either appended to a retained list that `addListener` has already taken
+  and delivered, or left in `retainedEventArguments` for a later "first listener"; the
+  listener that was just added does not get it.

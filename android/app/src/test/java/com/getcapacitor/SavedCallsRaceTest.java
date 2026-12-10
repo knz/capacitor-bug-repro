@@ -141,7 +141,7 @@ public class SavedCallsRaceTest {
      * and the fields used by the saved-call methods are initialised as their field
      * initialisers would. savedCallsLock exists only with the candidate fix (PR 8776).
      */
-    private static Bridge newBridgeWithoutWebView() throws Exception {
+    static Bridge newBridgeWithoutWebView() throws Exception {
         Class<?> unsafeClass = Class.forName("sun.misc.Unsafe");
         Field theUnsafe = unsafeClass.getDeclaredField("theUnsafe");
         theUnsafe.setAccessible(true);
